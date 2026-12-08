@@ -1,0 +1,130 @@
+name: Actions history cleanup (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview only (true) or perform deletion (false)"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      confirm_delete:
+        description: 'Type DELETE_OLD_RUNS only when dry_run is false'
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: actions-history-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Preview or prune old Actions runs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch run history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${GH_REPO}/actions/runs?per_page=100" > "${RUNNER_TEMP}/runs-pages.json"
+
+      - name: Apply retention policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUNS_JSON: ${{ runner.temp }}/runs-pages.json
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIRM_DELETE: ${{ inputs.confirm_delete }}
+        run: |
+          python - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          from collections import defaultdict
+
+          repo = os.environ["GH_REPO"]
+          pages = json.load(open(os.environ["RUNS_JSON"], encoding="utf-8"))
+          runs = [r for page in pages for r in page.get("workflow_runs", [])]
+
+          # Only manage the two workflows currently present in this repository.
+          target_names = {"Filament Renderer Spike", "Android build"}
+          runs = [r for r in runs if r.get("name") in target_names]
+
+          # Preserve historically meaningful renderer and pilot checkpoints.
+          milestone_ids = {
+              43684803361, 43682728476, 43679993942, 43676808019,
+              43662999365, 43660973263, 43657466211, 43655319975,
+              43378484431, 43277417626,
+          }
+          keep = set(milestone_ids)
+          grouped = defaultdict(list)
+          for run in runs:
+              if run.get("status") != "completed":
+                  keep.add(run["id"])
+                  continue
+              grouped[run.get("head_branch") or "unknown"].append(run)
+
+          for branch, items in grouped.items():
+              items.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+              success_limit = 8 if branch == "filament-renderer-spike" else 5
+              failure_limit = 2 if branch == "filament-renderer-spike" else 1
+              successes = [r for r in items if r.get("conclusion") == "success"]
+              failures = [r for r in items if r.get("conclusion") == "failure"]
+              keep.update(r["id"] for r in successes[:success_limit])
+              keep.update(r["id"] for r in failures[:failure_limit])
+
+          current_id = int(os.environ["CURRENT_RUN_ID"])
+          keep.add(current_id)
+          delete = [r for r in runs if r["id"] not in keep and r.get("status") == "completed"]
+          delete.sort(key=lambda r: r.get("created_at", ""))
+
+          dry_run = os.environ["DRY_RUN"].lower() == "true"
+          confirmed = os.environ.get("CONFIRM_DELETE", "") == "DELETE_OLD_RUNS"
+          if not dry_run and not confirmed:
+              print("Refusing deletion: confirm_delete must equal DELETE_OLD_RUNS.")
+              sys.exit(2)
+
+          print(f"Repository: {repo}")
+          print(f"Target workflow runs inspected: {len(runs)}")
+          print(f"Runs preserved: {len(runs) - len(delete)}")
+          print(f"Completed runs selected for deletion: {len(delete)}")
+          print(f"Mode: {'DRY RUN — no changes' if dry_run else 'DELETE MODE'}")
+          for run in delete:
+              print(f"DELETE CANDIDATE {run['id']} | {run.get('head_branch')} | {run.get('conclusion')} | {run.get('display_title')}")
+
+          if dry_run:
+              print("Preview complete. No workflow runs were deleted.")
+              sys.exit(0)
+
+          token = os.environ["GH_TOKEN"]
+          deleted = 0
+          for run in delete:
+              url = f"https://api.github.com/repos/{repo}/actions/runs/{run['id']}"
+              req = urllib.request.Request(
+                  url, method="DELETE",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      if response.status not in (200, 202, 204):
+                          raise RuntimeError(f"Unexpected HTTP status {response.status}")
+                  deleted += 1
+                  print(f"DELETED {run['id']}")
+              except urllib.error.HTTPError as error:
+                  print(f"FAILED {run['id']}: HTTP {error.code} {error.reason}")
+                  raise
+          print(f"Deletion complete: {deleted} runs deleted.")
+          PY
