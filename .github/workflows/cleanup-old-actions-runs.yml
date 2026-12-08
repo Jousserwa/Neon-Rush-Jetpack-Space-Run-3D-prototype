@@ -64,6 +64,11 @@ jobs:
               43684803361, 43682728476, 43679993942, 43676808019,
               43662999365, 43660973263, 43657466211, 43655319975,
               43378484431, 43277417626,
+              # Keep representative main-branch gameplay milestones:
+              43237935234, 43242971893, 43247010129,
+              43261675395, 43269747363,
+              # Keep the first verified rounded-pilot rebuild checkpoint:
+              43376456024,
           }
           keep = set(milestone_ids)
           grouped = defaultdict(list)
